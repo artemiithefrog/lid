@@ -1,0 +1,130 @@
+#!/bin/sh
+# lid-guard: keeps the Mac awake with the lid closed while `lid on` is set.
+# On battery it gives sleep back at the threshold and keeps it that way until
+# the charger is connected again.
+#
+# launchd runs it as root every minute and whenever the desired-state file
+# changes. install.sh copies it to /usr/local/libexec, so this user-writable
+# source never runs as root.
+#
+# usage: lid-guard <desired-file> [threshold-percent]
+
+set -u
+umask 022
+
+# The LID_GUARD_* variables are test hooks for test.sh. launchd sets none of
+# them for the daemon.
+PATH=${LID_GUARD_BIN:+$LID_GUARD_BIN:}/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+STATE_DIR=${LID_GUARD_STATE_DIR:-/var/run/lid-guard}
+LOG=${LID_GUARD_LOG:-/var/log/lid-guard.log}
+
+# decide DESIRED POWER PERCENT TRIPPED THRESHOLD -> "WANT TRIPPED"
+# WANT=1 keeps sleep disabled. TRIPPED=1 means the battery reached the
+# threshold (or could not be read) on this battery stretch; only AC clears it.
+decide() {
+    if [ "$1" != on ]; then
+        echo "0 0"
+    elif [ "$2" = ac ]; then
+        echo "1 0"
+    elif [ "$4" = 1 ]; then
+        echo "0 1"
+    else
+        case $3 in
+            '' | *[!0-9]*) echo "0 1" ;;
+            *) if [ "$3" -le "$5" ]; then echo "0 1"; else echo "1 0"; fi ;;
+        esac
+    fi
+}
+
+if [ "${LID_GUARD_LIB:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+desired_file=${1:?usage: lid-guard <desired-file> [threshold-percent]}
+threshold=${2:-20}
+
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$*" >> "$LOG"
+}
+
+desired=off
+[ "$(head -n 1 "$desired_file" 2>/dev/null | tr -d '[:space:]')" = on ] && desired=on
+
+batt=$(pmset -g batt 2>/dev/null)
+case $batt in
+    *"'Battery Power'"*) power=battery ;;
+    *) power=ac ;;
+esac
+percent=$(printf '%s\n' "$batt" | grep -Eo '[0-9]+%' | head -n 1 | tr -d '%')
+
+clamshell=$(ioreg -r -k AppleClamshellState -d 1 2>/dev/null)
+case $clamshell in
+    *'"AppleClamshellState" = Yes'*) lid=closed ;;
+    *) lid=open ;;
+esac
+# AppleClamshellCausesSleep turns No while an external display is connected:
+# that is Apple's own clamshell mode, so the screen and sleep are left alone.
+case $clamshell in
+    *'"AppleClamshellCausesSleep" = Yes'*) builtin_only=1 ;;
+    *) builtin_only=0 ;;
+esac
+
+current=$(pmset -g | awk '$1 == "SleepDisabled" { print $2 }')
+[ -n "$current" ] || current=0
+
+mkdir -p "$STATE_DIR"
+tripped=0
+[ -f "$STATE_DIR/tripped" ] && tripped=1
+
+# shellcheck disable=SC2046 # two words on purpose
+set -- $(decide "$desired" "$power" "$percent" "$tripped" "$threshold")
+want=$1
+now_tripped=$2
+
+if [ "$now_tripped" != "$tripped" ]; then
+    if [ "$now_tripped" = 1 ]; then
+        touch "$STATE_DIR/tripped"
+        log "battery ${percent:-?}% (threshold ${threshold}%): sleep is back until the charger is connected"
+    else
+        rm -f "$STATE_DIR/tripped"
+    fi
+fi
+
+changed=0
+if [ "$want" != "$current" ]; then
+    if pmset -a disablesleep "$want"; then
+        changed=1
+        log "disablesleep $current -> $want (desired=$desired power=$power battery=${percent:-?}% lid=$lid)"
+    else
+        log "pmset -a disablesleep $want failed"
+    fi
+fi
+
+{
+    echo "desired=$desired"
+    echo "want=$want"
+    echo "power=$power"
+    echo "battery=$percent"
+    echo "lid=$lid"
+    echo "tripped=$now_tripped"
+    echo "threshold=$threshold"
+    echo "checked_at=$(date +%s)"
+} > "$STATE_DIR/status.tmp" && mv -f "$STATE_DIR/status.tmp" "$STATE_DIR/status"
+
+if [ "$want" = 1 ] && [ "$lid" = closed ] && [ "$builtin_only" = 1 ]; then
+    # Keep the built-in panel dark under the closed lid, once per closing.
+    if [ ! -f "$STATE_DIR/display-off" ]; then
+        touch "$STATE_DIR/display-off"
+        pmset displaysleepnow
+        log "lid closed: display off, the Mac stays awake"
+    fi
+else
+    rm -f "$STATE_DIR/display-off"
+    # Sleep came back while the lid was already shut. That lid event is long
+    # gone and agents' caffeinate would keep the Mac up, so sleep explicitly.
+    if [ "$changed" = 1 ] && [ "$want" = 0 ] && [ "$lid" = closed ] && [ "$builtin_only" = 1 ]; then
+        log "lid closed: sleeping now"
+        pmset sleepnow >/dev/null
+    fi
+fi
